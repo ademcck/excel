@@ -1,0 +1,121 @@
+// The zip archive around the parts of a workbook, read and written in memory.
+import tags
+
+pub struct Part { name: str, from: int, packed: int, size: int, method: int, crc: int }
+
+fn num(data: List<byte>, at: int, size: int) -> int! {
+    if at < 0 || at + size > data.len() { fail "the file is cut off" }
+    return bytes.to_int(data, at, size)?
+}
+
+/// What is in the archive
+pub fn list(data: List<byte>) -> Map<str, Part>! {
+    if data.len() < 22 { fail "this is not an Excel file" }
+    // The table of contents is announced at the end, before a comment of up to 65535 bytes.
+    let mut end = data.len() - 22
+    while num(data, end, 4)? != 0x06054b50 {
+        end -= 1
+        if end < 0 || end < data.len() - 65557 { fail "the file is damaged or cut off" }
+    }
+    let mut count = num(data, end + 10, 2)?
+    let mut at = num(data, end + 16, 4)?
+    if (count == 0xffff || at == 0xffffffff) && end >= 20 && num(data, end - 20, 4)? == 0x07064b50 {
+        let big = num(data, end - 12, 8)?
+        if num(data, big, 4)? != 0x06064b50 { fail "the file is damaged" }
+        count = num(data, big + 32, 8)?
+        at = num(data, big + 48, 8)?
+    }
+    let mut parts: Map<str, Part> = [:]
+    for _ in 0..count {
+        if num(data, at, 4)? != 0x02014b50 { fail "the file is damaged" }
+        let (method, crc) = (num(data, at + 10, 2)?, num(data, at + 16, 4)?)
+        let (mut packed, mut size) = (num(data, at + 20, 4)?, num(data, at + 24, 4)?)
+        let (names, extra, note) = (num(data, at + 28, 2)?, num(data, at + 30, 2)?, num(data, at + 32, 2)?)
+        let mut head = num(data, at + 42, 4)?
+        if at + 46 + names + extra + note > data.len() { fail "the file is damaged" }
+        let name = data.slice(at + 46, at + 46 + names).to_text() or fail "the file is damaged"
+        // Numbers that need more than 4 bytes are in the extra part.
+        let mut x = at + 46 + names
+        let stop = x + extra
+        while x + 4 <= stop {
+            let (kind, long) = (num(data, x, 2)?, num(data, x + 2, 2)?)
+            if kind == 1 {
+                let mut y = x + 4
+                if size == 0xffffffff { size = num(data, y, 8)?
+                    y += 8 }
+                if packed == 0xffffffff { packed = num(data, y, 8)?
+                    y += 8 }
+                if head == 0xffffffff { head = num(data, y, 8)? }
+            }
+            x += 4 + long
+        }
+        if num(data, at + 8, 2)?.bit_and(1) == 1 { fail "the file is protected with a password" }
+        if num(data, head, 4)? != 0x04034b50 { fail "the file is damaged" }
+        let from = head + 30 + num(data, head + 26, 2)? + num(data, head + 28, 2)?
+        if packed < 0 || size < 0 || from + packed > data.len() { fail "the file is damaged or cut off" }
+        // Names do not differ by upper and lower case, and some programs write '\'.
+        let part = Part(name: name, from: from, packed: packed, size: size, method: method, crc: crc)
+        let clean = name.replace("\\", "/")
+        parts[clean] = part
+        if !parts.contains(clean.to_lower()) { parts[clean.to_lower()] = part }
+        at += 46 + names + extra + note
+    }
+    return parts
+}
+
+/// The content of one part. 'limit' is the largest size it may have.
+pub fn read(data: List<byte>, p: Part, limit: int) -> List<byte>! {
+    if p.size > limit { fail "'{p.name}' is larger than {limit / 1000000} MB when it is unpacked. If you trust the file, open it with a larger 'limit'" }
+    let inside = data.slice(p.from, p.from + p.packed)
+    if p.method == 0 { return inside }
+    if p.method != 8 { fail "'{p.name}' is packed in a way that is not known" }
+    // A gzip file is the same data with other words around it.
+    let mut whole = [byte(31), byte(139), byte(8), byte(0), byte(0), byte(0), byte(0), byte(0), byte(0), byte(255)]
+    whole.extend(inside)
+    whole.extend(bytes.from_int(p.crc, 4))
+    whole.extend(bytes.from_int(p.size, 4))
+    return gzip.decompress(whole, limit) or fail "'{p.name}' is damaged"
+}
+
+/// Makes an archive from names and texts.
+pub fn make(parts: List<(str, str)>) -> List<byte> {
+    let mut out: List<byte> = []
+    let mut table: List<byte> = []
+    for (name, text) in parts {
+        let zipped = gzip.compress(text.to_bytes())
+        let body = zipped.slice(10, -8)
+        let label = name.to_bytes()
+        // Version 2.0, no flags, packed, 1 January 1980, checksum and size of the content, no extras
+        let mut about = bytes.from_int(20, 2)
+        about.extend(bytes.from_int(0, 2))
+        about.extend(bytes.from_int(8, 2))
+        about.extend(bytes.from_int(0, 2))
+        about.extend(bytes.from_int(33, 2))
+        about.extend(zipped.slice(-8, -4))
+        about.extend(bytes.from_int(body.len(), 4))
+        about.extend(zipped.slice(-4))
+        about.extend(bytes.from_int(label.len(), 2))
+        about.extend(bytes.from_int(0, 2))
+        table.extend(bytes.from_int(0x02014b50, 4))
+        table.extend(bytes.from_int(20, 2))
+        table.extend(about)
+        table.extend(bytes.from_int(0, 8))
+        table.extend(bytes.from_int(0, 2))
+        table.extend(bytes.from_int(out.len(), 4))
+        table.extend(label)
+        out.extend(bytes.from_int(0x04034b50, 4))
+        out.extend(about)
+        out.extend(label)
+        out.extend(body)
+    }
+    let start = out.len()
+    out.extend(table)
+    out.extend(bytes.from_int(0x06054b50, 4))
+    out.extend(bytes.from_int(0, 4))
+    out.extend(bytes.from_int(parts.len(), 2))
+    out.extend(bytes.from_int(parts.len(), 2))
+    out.extend(bytes.from_int(table.len(), 4))
+    out.extend(bytes.from_int(start, 4))
+    out.extend(bytes.from_int(0, 2))
+    return out
+}

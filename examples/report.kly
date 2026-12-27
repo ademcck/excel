@@ -1,0 +1,19 @@
+// Reads sales, adds them up for each city and writes a report with two sheets: kolay run report.kly
+import excel
+
+struct Sale { city: str, product: str, amount: float, day: date.Date }
+struct Total { city: str, sales: int, amount: float }
+
+// Usually this file comes from somebody else. Here it is made first, so that the example runs.
+let day = date.new(2026, 12, 28)?
+excel.write("sales.xlsx", [Sale(city: "Ankara", product: "Tea", amount: 120.5, day: day), Sale(city: "İzmir", product: "Coffee", amount: 80.0, day: day), Sale(city: "Ankara", product: "Coffee", amount: 95.25, day: day)])?
+
+let sales: List<Sale> = excel.read("sales.xlsx")?
+let totals = sales.group_by(s => s.city).map((city, all) => Total(city: city, sales: all.len(), amount: all.map(s => s.amount).sum()))
+for t in totals { print("{t.city}: {t.amount.format(2)}") }
+
+let mut book = excel.book()
+book.add("Totals", totals, titles: ["city": "City", "sales": "Sales", "amount": "Amount"], formats: ["amount": "#,##0.00"])?
+book.add("All sales", sales, formats: ["amount": "#,##0.00"])?
+book.save("report.xlsx")?
+print("report.xlsx is ready")

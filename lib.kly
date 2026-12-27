@@ -1,0 +1,213 @@
+// excel: reads and writes the tables of Excel files (.xlsx) without Excel.
+import archive
+import cells
+import make
+import sheets
+
+/// An Excel file that was opened to be read
+pub struct File {
+    data: List<byte>
+    parts: Map<str, archive.Part>
+    places: List<sheets.Place>
+    common: sheets.Common
+    limit: int
+
+    /// The names of the sheets, in their order.
+    fn sheets(self) -> List<str> => self.places.map(p => p.name)
+    /// The rows of a sheet, the first one if no name is given: let people: List<Person> = file.read("People")? See excel.read.
+    fn read<T>(self, sheet: str = "", range: str = "") -> List<T>! {
+        let form = cells.want(json.schema(T))
+        let place = if sheet == "" { self.places[0] } else {
+            self.places.find(p => p.name.equals_ignore_case(sheet)) or fail "excel: there is no sheet '{sheet}', there is {self.sheets().join(", ")}"
+        }
+        let area = sheets.area(range)?
+        let rows = match sheets.rows(self.data, self.parts, place.part, self.common, self.limit, area) {
+            ok(all) => all
+            err(e) => fail "excel: the sheet '{place.name}' cannot be read: {e}"
+        }
+        let made: List<T>! = json.parse(table(rows, form, area)?)
+        match made {
+            ok(all) => return all
+            err(e) => fail "excel: {"{e}".remove_prefix("json: ")}"
+        }
+    }
+}
+/// Opens an Excel file to read several sheets of it: let file = excel.open("shop.xlsx")?
+/// 'limit' is the largest size in bytes that a sheet may have when it is unpacked.
+pub fn open(path: str, limit: int = 1000000000) -> File! {
+    let data = fs.read_bytes(path)?
+    match enter(data, limit) {
+        ok(f) => return f
+        err(e) => fail "excel: {path} cannot be read: {e}"
+    }
+}
+/// Reads an Excel file that is in memory, such as one that somebody sent to a server.
+pub fn from_bytes(take data: List<byte>, limit: int = 200000000) -> File! {
+    match enter(data, limit) {
+        ok(f) => return f
+        err(e) => fail "excel: the file cannot be read: {e}"
+    }
+}
+fn enter(take data: List<byte>, limit: int) -> File! {
+    let parts = sheets.parts(data)?
+    let (places, common) = sheets.open(data, parts, limit)?
+    return File(data: data, parts: parts, places: places, common: common, limit: limit)
+}
+/// Reads a table: let people: List<Person> = excel.read("people.xlsx")?
+/// Structs and maps are filled by the names in the first row, "First Name" fits the field first_name. For List<List<str>> and tuples every row counts.
+/// Without 'sheet' the first one is read. 'range' is a part of it, such as "B3:F20" or "A3" for everything from there on.
+pub fn read<T>(path: str, sheet: str = "", range: str = "") -> List<T>! {
+    let rows: List<T> = open(path)?.read(sheet, range)?
+    return rows
+}
+
+/// The rows as json that fits List<T>
+fn table(rows: List<sheets.Row>, form: cells.Want, area: sheets.Area) -> str! {
+    return match form.kind {
+        "struct" | "map" => named(rows, form)?
+        "list" => grid(rows, form, area)?
+        "tuple" => {
+            let mut out: List<str> = []
+            for r in rows {
+                if blank(r) { continue }
+                let at = r.cells.to_map(c => c.col)
+                let mut line: List<str> = []
+                for i, w in form.inner { line.push(cell(at, area.left + i, r.at, w)?) }
+                out.push("[{line.join(",")}]")
+            }
+            "[{out.join(",")}]"
+        }
+        _ => {
+            let mut out: List<str> = []
+            for r in rows {
+                if blank(r) { continue }
+                if let c = r.cells.find(c => c.col != area.left) { fail "excel: this table has more than one column, for example {cells.letters(c.col)}{r.at + 1}. Read it into structs, or choose one column such as range: \"{cells.letters(area.left)}:{cells.letters(area.left)}\"" }
+                out.push(cell(r.cells.to_map(c => c.col), area.left, r.at, form)?)
+            }
+            "[{out.join(",")}]"
+        }
+    }
+}
+fn blank(r: sheets.Row) -> bool => r.cells.all(c => c.kind == "text" && c.text.is_blank())
+fn cell(at: Map<int, cells.Cell>, col: int, row: int, w: cells.Want) -> str! {
+    let place = "{cells.letters(col)}{row + 1}"
+    return if let c = at.get(col) { cells.value(c, w, place)? } else { cells.empty(w, place)? }
+}
+
+/// Every row counts, also empty ones, and all are filled up to the same length.
+fn grid(rows: List<sheets.Row>, form: cells.Want, area: sheets.Area) -> str! {
+    if rows.is_empty() { return "[]" }
+    let width = (rows.map(r => r.cells[r.cells.len() - 1].col).max() or 0) - area.left + 1
+    let height = rows[rows.len() - 1].at - area.top + 1
+    if width * height > 20000000 { fail "excel: there is a value far away in {cells.letters(area.left + width - 1)}{area.top + height}, so the table would have {width * height} cells. Choose a part of it with 'range'" }
+    let w = form.inner[0].clone()
+    let mut out: List<str> = []
+    let mut row = area.top
+    for r in rows {
+        while row <= r.at {
+            let mut line: List<str> = []
+            let mut col = area.left
+            if row == r.at {
+                for c in r.cells {
+                    while col < c.col {
+                        line.push(cells.empty(w, "{cells.letters(col)}{row + 1}")?)
+                        col += 1
+                    }
+                    line.push(cells.value(c, w, "{cells.letters(col)}{row + 1}")?)
+                    col += 1
+                }
+            }
+            while col < area.left + width {
+                line.push(cells.empty(w, "{cells.letters(col)}{row + 1}")?)
+                col += 1
+            }
+            out.push("[{line.join(",")}]")
+            row += 1
+        }
+    }
+    return "[{out.join(",")}]"
+}
+
+/// The first row has the names.
+fn named(rows: List<sheets.Row>, form: cells.Want) -> str! {
+    let start = rows.position(r => !blank(r)) or return "[]"
+    let mut titles: List<(int, str)> = []
+    for c in rows[start].cells {
+        let name = cells.shown(c)?.trim()
+        if name != "" { titles.push((c.col, name)) }
+    }
+    // Which column goes where, and the type it has there
+    let mut plan: List<(int, str)> = []
+    let mut forms: List<cells.Want> = []
+    if form.kind == "map" {
+        for (col, name) in titles {
+            if plan.any(p => p.1 == name) { fail "excel: two columns are named '{name}'" }
+            plan.push((col, name))
+            forms.push(form.inner[0].clone())
+        }
+    } else {
+        for field, w in form.fields {
+            let exact = titles.filter(t => t.1 == field)
+            let near = if exact.is_empty() { titles.filter(t => cells.plain(t.1) == cells.plain(field)) } else { exact }
+            if near.len() > 1 { fail "excel: the columns {near.map(t => "{cells.letters(t.0)} ('{t.1}')").join(" and ")} both fit '{field}'" }
+            if near.is_empty() {
+                if w.needed && !w.maybe { fail "excel: there is no column for '{field}'. Row {rows[start].at + 1} has {titles.map(t => "'{t.1}'").join(", ")}" }
+                continue
+            }
+            plan.push((near[0].0, field))
+            forms.push(w.clone())
+        }
+    }
+    let names = plan.map(p => json.stringify(p.1))
+    let mut out: List<str> = []
+    for r in rows.slice(start + 1) {
+        if blank(r) { continue }
+        let mut line: List<str> = []
+        let mut at = 0
+        for i, p in plan {
+            // The columns are mostly in order, so the search goes on where it was.
+            if at > 0 && r.cells[at - 1].col >= p.0 { at = 0 }
+            while at < r.cells.len() && r.cells[at].col < p.0 { at += 1 }
+            let place = "{cells.letters(p.0)}{r.at + 1}"
+            if at < r.cells.len() && r.cells[at].col == p.0 {
+                let c = r.cells[at]
+                if c.kind != "text" || !c.text.is_blank() || forms[i].kind == "str" {
+                    line.push("{names[i]}:{cells.value(c, forms[i], place)?}")
+                    continue
+                }
+            }
+            // An empty cell takes the value that the struct gives.
+            if form.kind == "struct" && !forms[i].needed { continue }
+            line.push("{names[i]}:{cells.empty(forms[i], place)?}")
+        }
+        out.push("\{{line.join(",")}}")
+    }
+    return "[{out.join(",")}]"
+}
+
+/// An Excel file that is being made
+pub struct Book {
+    pages: List<make.Sheet> = []
+
+    /// Adds a sheet, see excel.write.
+    fn add<T>(mut self, sheet: str, rows: List<T>, titles: Map<str, str> = [:], formats: Map<str, str> = [:]) -> void! {
+        self.pages.push(make.sheet(sheet, rows.map(r => json.stringify(r)), cells.want(json.schema(T)), titles, formats)?)
+    }
+    /// The file as bytes, to send it without saving it.
+    fn to_bytes(self) -> List<byte>! => make.book(self.pages)?
+    /// Saves the file. A file that is already there is replaced as a whole.
+    fn save(self, path: str) -> void! {
+        let data = self.to_bytes()?
+        fs.write_bytes(path, data)?
+    }
+}
+/// Starts a file with several sheets: let mut book = excel.book(), then book.add("Sales", sales)? and book.save("report.xlsx")?
+pub fn book() -> Book => Book()
+
+/// Writes a table: excel.write("people.xlsx", people)? The names of the fields become the first row. A file that is already there is replaced as a whole.
+/// 'titles' gives columns other names: ["first_name": "First name"]. 'formats' says how numbers look: ["price": "#,##0.00"].
+pub fn write<T>(path: str, rows: List<T>, sheet: str = "Sheet1", titles: Map<str, str> = [:], formats: Map<str, str> = [:]) -> void! {
+    let mut b = book()
+    b.add(sheet, rows, titles, formats)?
+    b.save(path)?
+}

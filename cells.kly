@@ -1,0 +1,192 @@
+// Between the cells of a sheet and the types of a program. Nothing is rounded or cut off without being asked for.
+/// What a type of the program looks like, as far as a sheet needs it
+pub struct Want {
+    /// "int", "float", "bool", "str", "date", "any", "list", "tuple", "map", "struct", or "other" for enums
+    kind: str
+    /// May it be none?
+    maybe: bool = false
+    /// Does it have to be there?
+    needed: bool = true
+    /// The items of a list or a tuple, the values of a map
+    inner: List<Want> = []
+    /// The fields of a struct
+    fields: Map<str, Want> = [:]
+}
+
+/// Reads json.schema(T).
+pub fn want(schema: json.Value) -> Want => look(schema, schema.get("$defs").to_map(), 0)
+fn look(v: json.Value, names: Map<str, json.Value>, depth: int) -> Want {
+    if let to = v.get("$ref").to_text() {
+        let name = to.remove_prefix("#/$defs/")
+        if !names.contains(name) || depth > 1 { return Want(kind: "other") }
+        let form = names[name].clone()
+        let fields = form.get("properties").to_map()
+        if form.get("type").to_text() != "object" { return Want(kind: "other") }
+        if fields.contains("nanosecond") && fields.contains("offset") && fields.contains("zone") { return Want(kind: "date") }
+        let needed = form.get("required").to_list().map(f => f.to_text() or "").to_set()
+        let mut all: Map<str, Want> = [:]
+        for f, t in fields {
+            let mut w = look(t, names, depth + 1)
+            w.needed = needed.contains(f)
+            all[f] = w
+        }
+        return Want(kind: "struct", fields: all)
+    }
+    let any = v.get("anyOf").to_list()
+    if any.len() == 2 && any[1].get("type").to_text() == "null" {
+        let mut w = look(any[0], names, depth)
+        w.maybe = true
+        return w
+    }
+    let kind = v.get("type").to_text() or return Want(kind: if any.is_empty() { "any" } else { "other" })
+    return match kind {
+        "integer" => Want(kind: "int")
+        "number" => Want(kind: "float")
+        "boolean" => Want(kind: "bool")
+        "string" => Want(kind: "str")
+        "object" => Want(kind: "map", inner: [look(v.get("additionalProperties"), names, depth + 1)])
+        _ => {
+            let parts = v.get("prefixItems").to_list()
+            if parts.is_empty() { Want(kind: "list", inner: [look(v.get("items"), names, depth + 1)]) }
+            else { Want(kind: "tuple", inner: parts.map(p => look(p, names, depth + 1))) }
+        }
+    }
+}
+
+/// A cell that is not empty
+pub struct Cell {
+    /// Counted from 0
+    col: int
+    /// "number", "text", "bool" (1 or 0), "error" such as #N/A, "date" or "day" (a date without a clock time) in milliseconds since 1970, "time" in milliseconds, or "open": a formula whose result is not in the file
+    kind: str
+    text: str
+}
+
+/// The name of a column: 0 is A, 26 is AA
+pub fn letters(col: int) -> str {
+    let mut n = col + 1
+    let mut out = ""
+    while n > 0 {
+        out = "{(65 + (n - 1) % 26).to_char() or ""}{out}"
+        n = (n - 1) / 26
+    }
+    return out
+}
+/// The number of a column: A is 0
+pub fn column(name: str) -> int => name.chars().fold(0, (n, c) => n * 26 + c.code() - 64) - 1
+
+/// What a person sees, but always in the same form: numbers with a point, dates as 2026-12-28
+pub fn shown(c: Cell) -> str! {
+    return match c.kind {
+        "number" => digits(c.text)?
+        "bool" => if c.text == "1" { "true" } else { "false" }
+        "day" => moment(c.text).format("%Y-%m-%d")
+        "date" => {
+            let rest = c.text.to_int()? % 1000
+            "{moment(c.text).format()}{if rest == 0 { "" } else { ".{"{rest.abs()}".pad_left(3, "0")}" }}"
+        }
+        "time" => {
+            let ms = c.text.to_int()?
+            let s = ms.abs() / 1000
+            "{if ms < 0 { "-" } else { "" }}{two(s / 3600)}:{two(s / 60 % 60)}:{two(s % 60)}"
+        }
+        _ => c.text
+    }
+}
+fn two(n: int) -> str => "{n}".pad_left(2, "0")
+fn moment(ms: str) -> date.Date {
+    let n = ms.to_int() or 0
+    let part = ((n % 1000) + 1000) % 1000
+    let mut d = date.from_unix(float((n - part) / 1000), "UTC")
+    d.nanosecond = part * 1000000
+    return d
+}
+/// Excel keeps 15 digits. What a file has behind them is an inaccuracy of the computer: 0.30000000000000004 is 0.3.
+fn digits(raw: str) -> str! {
+    let bare = raw.trim_start("-")
+    if bare.is_digits() || (bare.len() <= 16 && bare.replace_first(".", "").is_digits() && !bare.starts_with(".") && !bare.ends_with(".")) { return raw }
+    let x = raw.to_float() or fail "'{raw}' is not a number"
+    if x == 0.0 { return "0" }
+    let mut before = 0
+    let mut y = x.abs()
+    while y >= 10.0 { y /= 10.0
+        before += 1 }
+    while y < 1.0 { y *= 10.0
+        before -= 1 }
+    if before > 14 { return "{if x < 0.0 { "-" } else { "" }}{(x.abs() / 10.0.pow(float(before - 14))).format(0)}{"0".repeat(before - 14)}" }
+    let text = x.format(14 - before)
+    return if text.contains(".") { text.trim_end("0").trim_end(".") } else { text }
+}
+fn whole(raw: str) -> int? {
+    match raw.to_int() {
+        ok(n) => return n
+        err(_) => {}
+    }
+    let x = raw.to_float() or return none
+    return if x == x.floor() && x.abs() <= 9007199254740992.0 { int(x) } else { none }
+}
+
+/// The value of a cell as json for this type. 'place' is its name for errors, such as "C5".
+pub fn value(c: Cell, w: Want, place: str) -> str! {
+    if c.kind == "open" { fail "excel: {place} is a formula, and the file does not have its result. Open it in Excel and save it once" }
+    let text = c.text.trim()
+    if c.kind == "error" && w.kind != "str" && w.kind != "any" { fail "excel: {place} has the error {c.text}" }
+    if text == "" && c.kind == "text" && w.kind != "str" && w.kind != "any" { return empty(w, place)? }
+    return match w.kind {
+        "str" => json.stringify(shown(c)?)
+        "int" => {
+            let n = (if c.kind == "number" || (c.kind == "text" && text.trim_start("-").is_digits()) { whole(text) } else { none }) or fail wrong(c, place, "a whole number")
+            "{n}"
+        }
+        "float" => {
+            if c.kind != "number" && c.kind != "text" { fail wrong(c, place, "a number") }
+            json.stringify(text.to_float() or fail wrong(c, place, "a number"))
+        }
+        "bool" => {
+            let word = if c.kind == "bool" || c.kind == "number" || c.kind == "text" { text.to_lower() } else { "" }
+            if word == "1" || word == "true" { "true" } else if word == "0" || word == "false" { "false" } else { fail wrong(c, place, "true or false") }
+        }
+        "date" => {
+            if c.kind == "day" || c.kind == "date" { json.stringify(moment(c.text)) } else if c.kind == "text" {
+                json.stringify(date.parse(text, zone: "UTC") or fail wrong(c, place, "a date"))
+            } else { fail wrong(c, place, "a date") }
+        }
+        "any" => match c.kind {
+            "number" => if let n = whole(text) { "{n}" } else { json.stringify(text.to_float()?) }
+            "bool" => if text == "1" { "true" } else { "false" }
+            _ => json.stringify(shown(c)?)
+        }
+        "other" => json.stringify(shown(c)?)
+        _ => fail "excel: a list, a map or a struct does not fit into one cell ({place})"
+    }
+}
+fn wrong(c: Cell, place: str, need: str) -> str {
+    let seen = shown(c) or c.text
+    let what = match c.kind { "day" | "date" => "the date ", "time" => "the time ", "bool" => "the value ", _ => "" }
+    return "excel: {place} is {what}{if c.kind == "text" { json.stringify(seen.slice(0, 60)) } else { seen }}, not {need}"
+}
+/// What an empty cell is for this type
+pub fn empty(w: Want, place: str) -> str! {
+    if w.maybe || w.kind == "any" { return "null" }
+    if w.kind == "str" { return "\"\"" }
+    fail "excel: {place} is empty. A type with '?' allows that, such as int?"
+}
+
+/// Names of columns are compared without spaces, signs, accents and upper case: "First Name" is first_name.
+pub fn plain(name: str) -> str {
+    let mut out: List<str> = []
+    for c in name.to_lower().chars() {
+        out.push(match c {
+            "ı" => "i", "ş" => "s", "ç" => "c", "ğ" => "g"
+            "á" | "à" | "â" | "ä" | "ã" | "å" => "a"
+            "é" | "è" | "ê" | "ë" => "e"
+            "í" | "ì" | "î" | "ï" => "i"
+            "ó" | "ò" | "ô" | "ö" | "õ" => "o"
+            "ú" | "ù" | "û" | "ü" => "u"
+            "ñ" => "n"
+            c if c.is_letters() || c.is_digits() => c
+            _ => ""
+        })
+    }
+    return out.join("")
+}

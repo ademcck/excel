@@ -1,0 +1,164 @@
+// Writes a workbook.
+import archive
+import cells
+
+/// A cell to write: "" (empty), "number", "text", "bool", "day" or "date"
+struct Out { kind: str, text: str }
+pub struct Sheet {
+    name: str
+    /// Titles of the columns, empty if there are none
+    titles: List<str>
+    /// Number formats of the columns, "" for the usual one
+    formats: List<str>
+    rows: List<List<Out>>
+}
+
+/// Turns rows, each given as json, into a sheet.
+pub fn sheet(name: str, rows: List<str>, w: cells.Want, titles: Map<str, str>, formats: Map<str, str>) -> Sheet! {
+    let named = w.kind == "struct" || w.kind == "map"
+    if !named && w.kind != "list" && w.kind != "tuple" { fail "excel: a sheet is made from a list of structs, maps, lists or tuples" }
+    let forms = if w.kind == "struct" { w.fields.values() } else { w.inner.clone() }
+    let mut keys: List<str> = w.fields.keys()
+    let mut seen: Set<str> = keys.to_set()
+    let mut lines: List<List<Out>> = []
+    if rows.len() > 1048575 { fail "excel: a sheet has at most 1048576 rows, these are {rows.len()}. Spread them over several sheets" }
+    for i, text in rows {
+        let mut line: List<Out> = []
+        let row = i + if named { 2 } else { 1 }
+        if named {
+            let fields: Map<str, json.Value> = json.parse(text)?
+            if w.kind == "map" { for k in fields.keys() { if seen.add(k) { keys.push(k) } } }
+            for c, k in keys { line.push(if fields.contains(k) { one(fields[k], forms[if w.kind == "map" { 0 } else { c }], row, c)? } else { Out(kind: "", text: "") }) }
+        } else {
+            let items: List<json.Value> = json.parse(text)?
+            for c, v in items { line.push(one(v, forms[if w.kind == "list" { 0 } else { c }], row, c)?) }
+        }
+        if line.len() > 16384 { fail "excel: a sheet has at most 16384 columns" }
+        lines.push(line)
+    }
+    for k in titles.keys() { if !seen.contains(k) { fail "excel: there is no column '{k}' for the title '{titles[k]}'" } }
+    for k in formats.keys() { if !seen.contains(k) { fail "excel: there is no column '{k}' for the format '{formats[k]}'" } }
+    return Sheet(name: name, titles: keys.map(k => titles.get(k) or k), formats: keys.map(k => formats.get(k) or ""), rows: lines)
+}
+fn one(v: json.Value, w: cells.Want, row: int, col: int) -> Out! {
+    let place = "{cells.letters(col)}{row}"
+    let raw = json.stringify(v)
+    if raw == "null" {
+        if w.kind == "float" && !w.maybe { fail "excel: the number for {place} is infinite or not a number" }
+        return Out(kind: "", text: "")
+    }
+    if w.kind == "date" {
+        let d: date.Date = json.parse(raw)?
+        let clock = d.hour + d.minute + d.second + d.nanosecond > 0
+        // Excel has no days before 1900 and counts its first two months wrongly.
+        if d.year < 1900 || (d.year == 1900 && d.month < 3) || d.year > 9999 { return Out(kind: "text", text: d.format(if clock { "%Y-%m-%d %H:%M:%S" } else { "%Y-%m-%d" })) }
+        // Excel has no time zones, so the clock is written as it stands.
+        let days = date.new(d.year, d.month, d.day)?.unix() / 86400.0 + 25569.0
+        let part = (float(d.hour * 3600 + d.minute * 60 + d.second) + float(d.nanosecond / 1000000) / 1000.0) / 86400.0
+        return Out(kind: if clock { "date" } else { "day" }, text: if clock { "{days + part}" } else { "{int(days)}" })
+    }
+    if raw == "true" || raw == "false" { return Out(kind: "bool", text: if raw == "true" { "1" } else { "0" }) }
+    if raw.starts_with("\"") {
+        let text = v.to_text() or ""
+        if text.len() > 32767 { fail "excel: the text for {place} has {text.len()} characters, a cell holds at most 32767" }
+        return Out(kind: if text == "" { "" } else { "text" }, text: text)
+    }
+    if raw.starts_with("[") || raw.starts_with("\{") { fail "excel: a list, a map or a struct does not fit into one cell ({place})" }
+    // Excel keeps 15 digits and would change the others, so a long number stays complete as a text.
+    let long = raw.trim_start("-").is_digits() && raw.trim_start("-").len() > 15
+    return Out(kind: if long { "text" } else { "number" }, text: raw)
+}
+
+const TOP = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const DOC = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const PACK = "http://schemas.openxmlformats.org/package/2006"
+
+/// The bytes of a workbook with these sheets
+pub fn book(sheets: List<Sheet>) -> List<byte>! {
+    if sheets.is_empty() { fail "excel: a workbook needs at least one sheet" }
+    let mut names: Set<str> = []
+    for s in sheets { check(s.name, names.add(s.name.to_lower()))? }
+    let mut texts: Map<str, int> = [:]
+    // Styles 0 to 3 are: usual, title, day, date
+    let mut formats: List<str> = []
+    let mut parts: List<(str, str)> = []
+    for i, s in sheets {
+        let text = page(s, i == 0, mut texts, mut formats)
+        parts.push(("xl/worksheets/sheet{i + 1}.xml", text))
+    }
+    let count = sheets.len()
+    let kind = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    let mut types = "{TOP}<Types xmlns=\"{PACK}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"{kind}.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"{kind}.styles+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"{kind}.sharedStrings+xml\"/>"
+    types = "{types}{(1..=count).map(i => "<Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"{kind}.worksheet+xml\"/>").join("")}</Types>"
+    let links = (1..=count).map(i => "<Relationship Id=\"rId{i}\" Type=\"{DOC}/worksheet\" Target=\"worksheets/sheet{i}.xml\"/>").join("")
+    let list = (1..=count).map(i => "<sheet name=\"{safe(sheets[i - 1].name)}\" sheetId=\"{i}\" r:id=\"rId{i}\"/>").join("")
+    let own = (0..formats.len()).map(i => "<numFmt numFmtId=\"{164 + i}\" formatCode=\"{safe(formats[i])}\"/>").join("")
+    let looks = (0..formats.len()).map(i => "<xf numFmtId=\"{164 + i}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>").join("")
+    let font = "<sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/>"
+    let mut all = [
+        ("[Content_Types].xml", types),
+        ("_rels/.rels", "{TOP}<Relationships xmlns=\"{PACK}/relationships\"><Relationship Id=\"rId1\" Type=\"{DOC}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+        ("xl/workbook.xml", "{TOP}<workbook xmlns=\"{MAIN}\" xmlns:r=\"{DOC}\"><sheets>{list}</sheets></workbook>"),
+        ("xl/_rels/workbook.xml.rels", "{TOP}<Relationships xmlns=\"{PACK}/relationships\">{links}<Relationship Id=\"rId{count + 1}\" Type=\"{DOC}/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId{count + 2}\" Type=\"{DOC}/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>"),
+        ("xl/styles.xml", "{TOP}<styleSheet xmlns=\"{MAIN}\">{if own == "" { "" } else { "<numFmts count=\"{formats.len()}\">{own}</numFmts>" }}<fonts count=\"2\"><font>{font}</font><font><b/>{font}</font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"{4 + formats.len()}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"14\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/><xf numFmtId=\"22\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>{looks}</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"),
+        ("xl/sharedStrings.xml", "{TOP}<sst xmlns=\"{MAIN}\" uniqueCount=\"{texts.len()}\">{texts.keys().map(t => "<si><t xml:space=\"preserve\">{safe(t)}</t></si>").join("")}</sst>")
+    ]
+    all.extend(parts)
+    return archive.make(all)
+}
+fn check(name: str, new: bool) -> void! {
+    if name == "" || name.len() > 31 { fail "excel: the name of a sheet needs 1 to 31 characters: '{name}'" }
+    if re.matches(r"[\[\]:*?/\\]", name) || name.starts_with("'") || name.ends_with("'") || name.to_lower() == "history" { fail "excel: '{name}' cannot be the name of a sheet, Excel does not allow [ ] : * ? / \\ in it" }
+    if !new { fail "excel: there are two sheets named '{name}'" }
+}
+
+fn page(s: Sheet, first: bool, mut texts: Map<str, int>, mut formats: List<str>) -> str {
+    let mut widths: List<int> = s.titles.map(t => t.len() + 2)
+    let mut out: List<str> = []
+    let looks = s.formats.map(f => if f == "" { 0 } else {
+        if !formats.contains(f) { formats.push(f) }
+        4 + (formats.index_of(f) or 0)
+    })
+    if !s.titles.is_empty() {
+        out.push("<row r=\"1\">")
+        for c, t in s.titles { if t != "" { out.push("<c r=\"{cells.letters(c)}1\" s=\"1\" t=\"s\"><v>{number(t, mut texts)}</v></c>") } }
+        out.push("</row>")
+    }
+    let names = (0..math.max(s.titles.len(), s.rows.map(r => r.len()).max() or 0)).map(c => cells.letters(c))
+    for i, line in s.rows {
+        let row = i + if s.titles.is_empty() { 1 } else { 2 }
+        out.push("<row r=\"{row}\">")
+        for c, o in line {
+            while widths.len() <= c { widths.push(0) }
+            if o.kind == "" { continue }
+            let size = match o.kind { "day" => 10, "date" => 16, _ => o.text.len() }
+            if size > widths[c] { widths[c] = size }
+            let mut look = looks.get(c) or 0
+            if look == 0 { look = match o.kind { "day" => 2, "date" => 3, _ => 0 } }
+            let style = if look == 0 { "" } else { " s=\"{look}\"" }
+            out.push(match o.kind {
+                "text" => "<c r=\"{names[c]}{row}\"{style} t=\"s\"><v>{number(o.text, mut texts)}</v></c>"
+                "bool" => "<c r=\"{names[c]}{row}\"{style} t=\"b\"><v>{o.text}</v></c>"
+                _ => "<c r=\"{names[c]}{row}\"{style}><v>{o.text}</v></c>"
+            })
+        }
+        out.push("</row>")
+    }
+    let cols = (0..widths.len()).map(c => "<col min=\"{c + 1}\" max=\"{c + 1}\" width=\"{math.min(widths[c], 58) + 2}\" customWidth=\"1\"/>").join("")
+    let pane = if s.titles.is_empty() { "" } else { "<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>" }
+    return "{TOP}<worksheet xmlns=\"{MAIN}\"><sheetViews><sheetView{if first { " tabSelected=\"1\"" } else { "" }} workbookViewId=\"0\">{pane}</sheetView></sheetViews>{if cols == "" { "" } else { "<cols>{cols}</cols>" }}<sheetData>{out.join("")}</sheetData></worksheet>"
+}
+fn number(text: str, mut texts: Map<str, int>) -> int {
+    if let n = texts.get(text) { return n }
+    let n = texts.len()
+    texts[text] = n
+    return n
+}
+/// Makes a text fit into xml. Signs that xml does not allow are written as _x0007_.
+fn safe(text: str) -> str {
+    let mut t = xml.escape(text)
+    if t.contains("_x") { t = re.replace(r"_(x[0-9A-Fa-f]{4}_)", t, "_x005F_$1") }
+    if !re.matches(r"[\x00-\x08\x0b-\x1f\x{fffe}\x{ffff}]", t) { return t }
+    return re.replace_with(r"[\x00-\x08\x0b-\x1f\x{fffe}\x{ffff}]", t, m => "_x{m.text.code().to_base(16).to_upper().pad_left(4, "0")}_")
+}

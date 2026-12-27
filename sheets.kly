@@ -1,0 +1,217 @@
+// Reads a workbook: which sheets it has, its texts and styles, and the cells of a sheet.
+import archive
+import cells
+import tags
+
+pub struct Place { name: str, part: str }
+pub struct Row { at: int, cells: List<cells.Cell> }
+
+/// What all sheets of a workbook share
+pub struct Common { texts: List<str>, styles: List<str>, since: float }
+
+const OLD = "it is an old .xls file or protected with a password. Save it in Excel as .xlsx without a password"
+
+pub fn parts(data: List<byte>) -> Map<str, archive.Part>! {
+    if data.len() > 4 && data[0] == 208 && data[1] == 207 && data[2] == 17 && data[3] == 224 { fail OLD }
+    if data.len() < 4 || data[0] != 80 || data[1] != 75 { fail "it is not an .xlsx file" }
+    return archive.list(data)?
+}
+fn load(data: List<byte>, all: Map<str, archive.Part>, name: str, limit: int) -> tags.Tags! {
+    let p = all.get(if all.contains(name) { name } else { name.to_lower() }) or fail "'{name}' is missing in it"
+    return tags.read(archive.read(data, p, limit)?)?
+}
+
+/// The files that belong to a part: their id, kind and path
+fn links(data: List<byte>, all: Map<str, archive.Part>, of: str, limit: int) -> List<(str, str, str)>! {
+    let folder = if of.contains("/") { of.slice(0, (of.last_index_of("/") or 0) + 1) } else { "" }
+    let name = "{folder}_rels/{of.slice(folder.len())}.rels"
+    let mut out: List<(str, str, str)> = []
+    if !all.contains(name) && !all.contains(name.to_lower()) { return out }
+    let mut t = load(data, all, name, limit)?
+    while t.next()? {
+        if !t.opens("Relationship") { continue }
+        let to = t.attr("Target")?
+        let kind = t.attr("Type")?
+        out.push((t.attr("Id")?, kind.slice((kind.last_index_of("/") or -1) + 1), if to.starts_with("/") { to.slice(1) } else { around("{folder}{to}") }))
+    }
+    return out
+}
+fn around(path: str) -> str {
+    let mut out: List<str> = []
+    for p in path.split("/") { if p == ".." { let old = out.pop() } else if p != "." { out.push(p) } }
+    return out.join("/")
+}
+
+/// The sheets in their order, and what they share
+pub fn open(data: List<byte>, all: Map<str, archive.Part>, limit: int) -> (List<Place>, Common)! {
+    let book = links(data, all, "", limit)?.find(l => l.1 == "officeDocument") or fail "it is not an .xlsx file"
+    if book.2.to_lower().ends_with(".bin") { fail "it is an .xlsb file. Save it in Excel as .xlsx" }
+    let near = links(data, all, book.2, limit)?
+    let mut places: List<Place> = []
+    let mut since = 25569.0
+    let mut t = load(data, all, book.2, limit)?
+    while t.next()? {
+        // Old Excel for Mac counts days from 1904.
+        if t.opens("workbookPr") && ["1", "true"].contains(t.attr("date1904")?) { since = 24107.0 }
+        if !t.opens("sheet") { continue }
+        let id = t.attr("id")?
+        let name = t.attr("name")?
+        // Sheets that are only a chart have no cells.
+        if let l = near.find(l => l.0 == id && l.1 == "worksheet") { places.push(Place(name: name, part: l.2)) }
+    }
+    if places.is_empty() { fail "there is no sheet in it" }
+    let mut texts: List<str> = []
+    if let l = near.find(l => l.1 == "sharedStrings") {
+        let mut t = load(data, all, l.2, limit)?
+        while t.next()? { if t.opens("si") { texts.push(words(mut t, "si")?) } }
+    }
+    let mut kinds: List<str> = []
+    if let l = near.find(l => l.1 == "styles") {
+        let mut t = load(data, all, l.2, limit)?
+        kinds = styles(mut t)?
+    }
+    return (places, Common(texts: texts, styles: kinds, since: since))
+}
+
+/// The text up to the end of this tag. It can be in several pieces with their own colors.
+fn words(mut t: tags.Tags, end: str) -> str! {
+    if t.alone { return "" }
+    let mut out = ""
+    while t.next()? {
+        if t.closes(end) { return tags.unescape(out)? }
+        // The Japanese reading aid is not a part of the text.
+        if t.opens("rPh") { t.leave()? }
+        if t.opens("t") && !t.alone {
+            t.next()?
+            let piece = t.text()?
+            out = if out == "" { piece } else { "{out}{piece}" }
+        }
+    }
+    fail "it is cut off"
+}
+
+/// For each style whether it shows a "day", "date" "time" or "elapsed", or "" for a number
+fn styles(mut t: tags.Tags) -> List<str>! {
+    let mut own: Map<int, str> = [:]
+    let mut out: List<str> = []
+    let mut inside = false
+    while t.next()? {
+        if t.opens("numFmt") { own[t.attr("numFmtId")?.to_int()?] = form(t.attr("formatCode")?) }
+        if t.name == "cellXfs" { inside = t.kind == "open" && !t.alone }
+        if inside && t.opens("xf") {
+            let id = t.attr("numFmtId")?.to_int() or 0
+            out.push(own.get(id) or match id {
+                14 | 15 | 16 | 17 => "day"
+                22 => "date"
+                18 | 19 | 20 | 21 | 45 | 47 => "time"
+                46 => "elapsed"
+                n if (n >= 27 && n <= 31) || n == 36 || (n >= 50 && n <= 54) || n == 57 || n == 58 => "day"
+                n if (n >= 32 && n <= 35) || n == 55 || n == 56 => "time"
+                _ => ""
+            })
+        }
+    }
+    return out
+}
+/// What a number format shows: "dd.mm.yyyy hh:mm" is a "date"
+fn form(code: str) -> str {
+    // Only the part for positive numbers counts, and without texts, colors and escaped signs.
+    let bare = re.replace(r"""["][^"]*["]|\\.|_.|\*.""", code, "").to_lower().split(";")[0]
+    if re.matches(r"\[(h+|m+|s+)\]", bare) { return "elapsed" }
+    let text = re.replace(r"\[[^\]]*\]|general|am/pm|a/p", bare, "")
+    let day = text.contains("d") || text.contains("y")
+    let clock = text.contains("h") || text.contains("s")
+    return if day { if clock { "date" } else { "day" } } else if clock { "time" } else if text.contains("m") { "day" } else { "" }
+}
+
+/// All cells of a sheet that have something in them, row by row, only those inside the given corners
+pub fn rows(data: List<byte>, all: Map<str, archive.Part>, part: str, common: Common, limit: int, area: Area) -> List<Row>! {
+    let mut t = load(data, all, part, limit)?
+    let mut out: List<Row> = []
+    let (mut row, mut col) = (0, 0)
+    let mut line: List<cells.Cell> = []
+    while t.next()? {
+        if t.closes("row") {
+            if !line.is_empty() {
+                out.push(Row(at: row - 1, cells: line.clone()))
+                line.clear()
+            }
+        } else if t.opens("row") {
+            let r = t.attr("r")?
+            let now = if r == "" { row + 1 } else { r.to_int()? }
+            if now <= row || now > 1048576 { fail "the rows are out of order at row {r}" }
+            row = now
+            col = 0
+            if row - 1 > area.bottom { break }
+        } else if t.opens("c") {
+            let r = t.attr("r")?
+            let now = if r == "" { col + 1 } else { cells.column(r.trim_end("0123456789")) + 1 }
+            if now <= col || now > 16384 { fail "the cells are out of order at {r}" }
+            col = now
+            if t.alone { continue }
+            let kind = t.attr("t")?
+            let style = t.attr("s")?
+            let mut text = ""
+            let mut formula = false
+            let mut there = false
+            while t.next()? {
+                if t.closes("c") { break }
+                if t.opens("f") {
+                    formula = true
+                    t.leave()?
+                } else if t.opens("v") && !t.alone {
+                    t.next()?
+                    text = t.text()?
+                    there = true
+                } else if t.opens("is") {
+                    text = words(mut t, "is")?
+                    there = true
+                }
+            }
+            if row - 1 < area.top || col - 1 < area.left || col - 1 > area.right { continue }
+            if !there && !formula { continue }
+            if formula && text == "" && kind != "str" {
+                line.push(cells.Cell(col: col - 1, kind: "open", text: ""))
+                continue
+            }
+            let look = if style == "" { "" } else { common.styles.get(style.to_int()?) or "" }
+            let (what, value) = match kind {
+                "s" => ("text", common.texts.get(text.trim().to_int()?) or fail "a text is missing in it")
+                "str" => ("text", tags.unescape(text)?)
+                "inlineStr" => ("text", text)
+                "b" => ("bool", if text.trim() == "1" || text.trim() == "true" { "1" } else { "0" })
+                "e" => ("error", text)
+                "d" => (if text.contains("T") { "date" } else { "day" }, "{int((date.parse(text, zone: "UTC")?.unix() * 1000.0).round())}")
+                _ => if look == "" || text == "" { ("number", text.trim()) } else { moment(text.trim(), look, common.since)? }
+            }
+            if value != "" { line.push(cells.Cell(col: col - 1, kind: what, text: value)) }
+        }
+    }
+    return out
+}
+/// Days since 1900 or 1904 as milliseconds since 1970. What is outside the calendar of Excel stays a number.
+fn moment(raw: str, look: str, since: float) -> (str, str)! {
+    let days = raw.to_float()?
+    if days >= 2958466.0 || days < 0.0 { return ("number", raw) }
+    // "elapsed" counts on after 24 hours. A clock time with a day in front is a whole date of which only the clock is shown.
+    if look == "elapsed" || (look == "time" && days < 1.0) { return ("time", "{int((days * 86400000.0).round())}") }
+    // Excel believes that 1900 had a 29 February.
+    let early = if days < 60.0 && since > 25000.0 { 1.0 } else { 0.0 }
+    let at = int(((days + early - since) * 86400000.0).round())
+    return (if look == "day" && at % 86400000 == 0 { "day" } else { "date" }, "{at}")
+}
+
+/// A part of a sheet, counted from 0. All corners belong to it.
+pub struct Area { left: int = 0, top: int = 0, right: int = 16383, bottom: int = 1048575 }
+
+/// Reads "B3:F20", "B:F", "B3:F" or "B3", which goes on to the end.
+pub fn area(text: str) -> Area! {
+    if text == "" { return Area() }
+    let clean = text.to_upper().replace("$", "")
+    if !re.matches(r"^([A-Z]{1,3}\d{0,7}|\d{1,7})(:([A-Z]{1,3}\d{0,7}|\d{1,7}))?$", clean) { fail "excel: '{text}' is not a range, write it as in B3:F20" }
+    let (from, to) = clean.split_once(":") or (clean, "")
+    let a = Area(left: math.max(0, cells.column(from.trim_end("0123456789"))), top: math.max(0, (from.trim_start("ABCDEFGHIJKLMNOPQRSTUVWXYZ").to_int() or 1) - 1),
+        right: if to.trim_end("0123456789") == "" { 16383 } else { cells.column(to.trim_end("0123456789")) }, bottom: (to.trim_start("ABCDEFGHIJKLMNOPQRSTUVWXYZ").to_int() or 1048576) - 1)
+    if a.right < a.left || a.bottom < a.top { fail "excel: the range '{text}' ends before it begins" }
+    return a
+}

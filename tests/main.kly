@@ -1,0 +1,173 @@
+// Run it with: kolay test main.kly
+import excel
+
+struct Person { first_name: str, yas: int, price_tl: float, joined: date.Date, member: bool, note: str?, extra: int = 3 }
+enum Kind { small, big }
+struct Sale { id: int, name: str, price: float, on: date.Date, paid: bool? = none, kind: Kind = Kind.big }
+
+fn say<T>(r: T!) -> str => match r {
+    ok(_) => "fine"
+    err(e) => "{e}".remove_prefix("excel: ")
+}
+fn bad(r: void!) -> str => match r {
+    ok(_) => "fine"
+    err(e) => "{e}".remove_prefix("excel: ")
+}
+fn sale(id: int, name: str) -> Sale => Sale(id: id, name: name, price: 0.1, on: date.new(2026, 1, 2) or date.utc())
+fn copy(b: excel.Book) -> excel.File! => excel.from_bytes(b.to_bytes()?)?
+
+test "files of other programs" {
+    for f in ["files/openpyxl.xlsx", "files/libreoffice.xlsx"] {
+        let x = excel.open(f)?
+        assert(x.sheets()[0] == "Müşteriler")
+        let all: List<Person> = x.read()?
+        assert(all.map(p => p.first_name) == ["Ada", "Şükrü", "Bob"])
+        assert(all.map(p => p.yas) == [36, 41, 7])
+        assert(all.map(p => p.joined.format()) == ["2026-12-28 00:00:00", "2026-01-02 10:30:15", "1999-12-31 00:00:00"])
+        assert(all.map(p => p.member) == [true, false, true])
+        assert(all.map(p => p.note or "-") == ["a & b <c>", "-", " two\nlines "])
+        assert(all[1].price_tl == 1234567.89 && all[0].extra == 3)
+        let maps: List<Map<str, str>> = x.read()?
+        assert(maps[0] == ["First Name": "Ada", "Yaş": "36", "Price (TL)": "0.3", "Joined": "2026-12-28", "Member": "true", "Note": "a & b <c>"])
+        let none_there: List<List<str>> = x.read("EMPTY")?
+        assert(none_there.is_empty())
+    }
+}
+test "formulas" {
+    let kinds: List<List<str>> = excel.read("files/libreoffice.xlsx", sheet: "Kinds", range: "A1:E3")?
+    assert(kinds == [["5", "10", "09:05:00", "30:05:00", "#N/A"], ["1.5", "5", "007", "1234567890123460000", ""], ["", "", "2026-12-28", "", ""]])
+    let open: List<List<str>>! = excel.read("files/openpyxl.xlsx", sheet: "Kinds")
+    assert(say(open) == "B1 is a formula, and the file does not have its result. Open it in Excel and save it once")
+}
+test "unusual files" {
+    let x = excel.open("files/odd.xlsx")?
+    assert(x.sheets() == ["A > B"])
+    let all: List<List<str>> = x.read()?
+    assert(all[0] == ["a<b>&A_x0041_", "1904-01-02", "36:00:00", "1.5", ""])
+    assert(all[1] == ["", "", "", "", ""])
+    assert(all[2] == ["", "#DIV/0!", "true", "", "2026-01-02 03:04:05"])
+    assert(all[3] == ["2013-07-07 06:00:00", "99999999999", "1.1", "1000", "12:00:00"])
+    let mixed: List<List<json.Value>> = x.read(range: "B4:D4")?
+    assert(json.stringify(mixed) == "[[99999999999,1.1,1000]]")
+    let n: List<int>! = x.read(range: "B3:B3")
+    assert(say(n) == "B3 has the error #DIV/0!")
+}
+test "parts of a sheet" {
+    let mut b = excel.book()
+    b.add("a", [["Report", "", ""], ["", "", ""], ["", "x", "y"], ["", "1", "2"], ["", "3", "4"]])?
+    let f = copy(b)?
+    let points: List<Map<str, int>> = f.read(range: "B3")?
+    assert(points == [["x": 1, "y": 2], ["x": 3, "y": 4]])
+    let column: List<int> = f.read(range: "C4:C")?
+    assert(column == [2, 4])
+    let pairs: List<(int, int?)> = f.read(range: "B4:B5")?
+    assert(pairs == [(1, none), (3, none)])
+    let small: List<List<str>> = f.read(range: "$B$3:$C$4")?
+    assert(small == [["x", "y"], ["1", "2"]])
+    let bad: List<int>! = f.read(range: "3B")
+    assert(say(bad) == "'3B' is not a range, write it as in B3:F20")
+    let turned: List<int>! = f.read(range: "C1:A1")
+    assert(say(turned) == "the range 'C1:A1' ends before it begins")
+    let wide: List<int>! = f.read(range: "B4")
+    assert(say(wide) == "this table has more than one column, for example C4. Read it into structs, or choose one column such as range: \"B:B\"")
+}
+test "what is written comes back" {
+    let strange = " <a> & \"b\" _x0041_ \r\n\t{7.to_char()?} 😀 =1+1"
+    let mut sales = [sale(1, strange), sale(-9223372036854775807, ""), sale(3, "007")]
+    sales[1].paid = false
+    sales[1].kind = Kind.small
+    sales[1].price = 1234567.891
+    sales[2].price = 0.000000001
+    sales[2].on = date.new(2026, 12, 28, 10, 30, 15)?
+    let mut b = excel.book()
+    b.add("Şirket & Co", sales, titles: ["name": "Full name"], formats: ["price": "#,##0.00 \"TL\""])?
+    let text: List<List<str>> = copy(b)?.read()?
+    assert(text[0] == ["id", "Full name", "price", "on", "paid", "kind"])
+    assert(text[2] == ["-9223372036854775807", "", "1234567.891", "2026-01-02", "false", "small"])
+    let mut plain = excel.book()
+    plain.add("a", sales)?
+    let back: List<Sale> = copy(plain)?.read()?
+    assert(back.map(s => s.name) == sales.map(s => s.name))
+    assert(back.map(s => s.id) == sales.map(s => s.id))
+    assert(back.map(s => s.price) == sales.map(s => s.price))
+    assert(back.all(s => sales.any(o => o.on.is_same(s.on))))
+    assert(back[1].paid == false && back[0].paid == none && back[1].kind == Kind.small)
+}
+test "maps, tuples and lists" {
+    let mut b = excel.book()
+    b.add("maps", [["a": 1, "b": 2], ["b": 3, "c": 4]])?
+    b.add("tuples", [("x", 1.5, true)])?
+    let nobody: List<Sale> = []
+    b.add("nobody", nobody)?
+    let f = copy(b)?
+    assert(f.sheets() == ["maps", "tuples", "nobody"])
+    let maps: List<List<str>> = f.read("maps")?
+    assert(maps == [["a", "b", "c"], ["1", "2", ""], ["", "3", "4"]])
+    let tuples: List<(str, float, bool)> = f.read("tuples")?
+    assert(tuples == [("x", 1.5, true)])
+    let none_there: List<Sale> = f.read("nobody")?
+    assert(none_there.is_empty())
+}
+test "errors when reading" {
+    let mut b = excel.book()
+    b.add("a", [["id", "Name", "name ", "price", "on"], ["1.5", "x", "y", "abc", "28.12.2026"], ["", "", "", "", ""]])?
+    let f = copy(b)?
+    let two: List<Sale>! = f.read()
+    let missing: List<Person>! = f.read()
+    let ids: List<int>! = f.read(range: "A2:A")
+    let days: List<date.Date>! = f.read(range: "E2:E")
+    let prices: List<float>! = f.read(range: "D2:D")
+    let sheet: List<int>! = f.read("b")
+    // 'name ' is trimmed, so it fits exactly.
+    assert(say(two) == "A2 is \"1.5\", not a whole number")
+    assert(say(missing) == "there is no column for 'first_name'. Row 1 has 'id', 'Name', 'name', 'price', 'on'")
+    assert(say(ids) == "A2 is \"1.5\", not a whole number")
+    assert(say(days) == "E2 is \"28.12.2026\", not a date")
+    assert(say(prices) == "D2 is \"abc\", not a number")
+    assert(say(sheet) == "there is no sheet 'b', there is a")
+    let mut c = excel.book()
+    c.add("a", [("id", "price"), ("7", "")])?
+    let empty: List<Map<str, int>>! = copy(c)?.read()
+    assert(say(empty) == "B2 is empty. A type with '?' allows that, such as int?")
+}
+test "files that are not Excel files" {
+    assert(say(excel.from_bytes("hello world".to_bytes())) == "the file cannot be read: it is not an .xlsx file")
+    assert(say(excel.from_bytes([])) == "the file cannot be read: it is not an .xlsx file")
+    assert(say(excel.from_bytes(bytes.from_hex("d0cf11e0a1b11ae1")?)).contains("old .xls file or protected with a password"))
+    assert(say(excel.open("files/nothing.xlsx")) != "fine")
+    let whole = fs.read_bytes("files/libreoffice.xlsx")?
+    assert(say(excel.from_bytes(whole.slice(0, 5000))).contains("damaged or cut off"))
+    assert(say(excel.from_bytes(whole.clone(), limit: 100)).contains("larger than"))
+    // Damage in any place gives an error or the right cells, but never stops the program.
+    for i in 0..300 {
+        let mut broken = whole.clone()
+        let at = random.int(0, broken.len() - 1)
+        broken[at] = byte(random.int(0, 255))
+        match excel.from_bytes(broken) {
+            ok(f) => { let rows: List<List<str>>! = f.read() }
+            err(_) => {}
+        }
+    }
+}
+test "errors when writing" {
+    let mut b = excel.book()
+    assert(say(b.to_bytes()) == "a workbook needs at least one sheet")
+    assert(bad(b.add("a", [[1.0 / 0.0]])) == "the number for A1 is infinite or not a number")
+    assert(bad(b.add("a", [[[1]]])) == "a list, a map or a struct does not fit into one cell (A1)")
+    assert(bad(b.add("a", ["x"])) == "a sheet is made from a list of structs, maps, lists or tuples")
+    assert(bad(b.add("a", [["x".repeat(32768)]])).contains("a cell holds at most 32767"))
+    assert(bad(b.add("a", [sale(1, "a")], formats: ["prise": "0.00"])) == "there is no column 'prise' for the format '0.00'")
+    b.add("a/b", [[1]])?
+    assert(say(b.to_bytes()).contains("cannot be the name of a sheet"))
+    let mut c = excel.book()
+    c.add("a", [[1]])?
+    c.add("A", [[1]])?
+    assert(say(c.to_bytes()) == "there are two sheets named 'A'")
+}
+test "saving" {
+    let path = path.join(fs.temp_dir()?, "kolay-excel-{env.pid()}.xlsx")
+    excel.write(path, [("a", 1)], sheet: "One")?
+    let back: List<(str, int)> = excel.read(path, sheet: "one")?
+    fs.remove(path)?
+    assert(back == [("a", 1)])
+}
